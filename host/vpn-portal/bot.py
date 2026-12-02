@@ -3028,7 +3028,9 @@ async def cmd_expiry(update, context):
 
     Cut-off on this platform is TIME-based (customers.expires_at), NOT a data
     cap -- see quota-monitor._kill_expired_customers (TKT-011 v2.0). Optional
-    arg: /expiry <days> to show only customers expiring within N days.
+    arg: /expiry <days> to show only customers expiring within N days;
+    /expiry all shows everything. The default view hides customers that
+    expired more than 7 days ago to keep the list short.
     """
     audit("expiry")
     import app
@@ -3037,11 +3039,12 @@ async def cmd_expiry(update, context):
 
     args = context.args or []
     within_days = None
-    if args:
+    show_all = bool(args) and str(args[0]).lower() in ("all", "-a")
+    if args and not show_all:
         try:
             within_days = int(args[0])
         except (TypeError, ValueError):
-            await update.message.reply_text("Usage: `/expiry [days]`", parse_mode=ParseMode.MARKDOWN)
+            await update.message.reply_text("Usage: `/expiry [days|all]`", parse_mode=ParseMode.MARKDOWN)
             return
 
     rows = app.db_query(
@@ -3057,6 +3060,7 @@ async def cmd_expiry(update, context):
     now = datetime.now(timezone.utc)
     lines = ["*Expiry Watch* -- cut-off is by date/time (`expires_at`), not data", ""]
     shown = 0
+    hidden_old = 0  # expired >7d ago, hidden from the default view
     for r in rows:
         exp = r["expires_at"]
         if isinstance(exp, str):
@@ -3065,6 +3069,9 @@ async def cmd_expiry(update, context):
             exp_dt = exp.replace(tzinfo=timezone.utc) if exp.tzinfo is None else exp
         secs = (exp_dt - now).total_seconds()
         if within_days is not None and secs > within_days * 86400:
+            continue
+        if within_days is None and not show_all and secs < -7 * 86400:
+            hidden_old += 1
             continue
         if secs < 0:
             flag, rel = "🔴", f"left EXPIRED {-secs / 3600:.0f}h ago"
@@ -3098,9 +3105,16 @@ async def cmd_expiry(update, context):
         )
         shown += 1
     if not shown:
+        if hidden_old:
+            await update.message.reply_text(
+                f"No active customers -- {hidden_old} expired over 7d ago are hidden. `/expiry all` shows them.",
+                parse_mode=ParseMode.MARKDOWN)
+            return
         await update.message.reply_text(f"No customers expiring within {within_days} day(s).", parse_mode=ParseMode.MARKDOWN)
         return
     lines.append("")
+    if hidden_old:
+        lines.append(f"... {hidden_old} expired over 7d ago hidden -- `/expiry all`")
     lines.append(f"Showing {shown} of {len(rows)}")
     await safe_md_send(update.message, "\n".join(lines))
 
