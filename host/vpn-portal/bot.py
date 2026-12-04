@@ -3251,7 +3251,373 @@ async def cmd_audit(update, context):
 # and the BotFather menu push (in _post_init_register_commands). To add a
 # new /command: add one row here, restart the bot, done. Don't register
 # commands anywhere else -- keep this list the only registration table.
+# ================= Customer payments (RECORDS ONLY — no behaviour change) =================
+# Append-only log kept purely for records. Nothing here touches expiry, RADIUS, charon or
+# the tunnel; the only external read is customers(name/display_name) and tiers(price hint).
+PD_SELECT, PD_TIER, PD_AMOUNT, PD_CUR, PD_CONFIRM = range(30, 35)
+
+PAY_CURRENCIES = [
+    ("ZAR", "Rand (R)"),
+    ("EUR", "Euro (EUR)"),
+    ("AOA", "Kwanza (Kz)"),
+    ("USD", "Dollar ($)"),
+]
+PAY_CURRENCY_SYMBOL = {"ZAR": "R", "EUR": "EUR ", "AOA": "Kz", "USD": "$"}
+
+PAYMENTS_DDL = (
+    "CREATE TABLE IF NOT EXISTS customer_payments ("
+    "id INT AUTO_INCREMENT PRIMARY KEY,"
+    "customer_id INT NULL,"
+    "customer_name VARCHAR(128) NOT NULL,"
+    "tier_name VARCHAR(64) NULL,"
+    "paid_date DATE NOT NULL,"
+    "amount DECIMAL(12,2) NOT NULL DEFAULT 0,"
+    "currency VARCHAR(8) NOT NULL DEFAULT 'ZAR',"
+    "method VARCHAR(32) NULL,"
+    "reference VARCHAR(128) NULL,"
+    "period VARCHAR(64) NULL,"
+    "note VARCHAR(255) NULL,"
+    "kind VARCHAR(12) NOT NULL DEFAULT 'PAYMENT',"
+    "void_of INT NULL,"
+    "recorded_by VARCHAR(128) NULL,"
+    "recorded_at DATETIME NOT NULL,"
+    "INDEX ix_cp_customer (customer_id),"
+    "INDEX ix_cp_name (customer_name),"
+    "INDEX ix_cp_date (paid_date)"
+    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+)
+PAYMENTS_ALTERS = [
+    "ALTER TABLE customer_payments ADD COLUMN IF NOT EXISTS currency VARCHAR(8) NULL",
+    "ALTER TABLE customer_payments ADD COLUMN IF NOT EXISTS tier_name VARCHAR(64) NULL",
+]
+
+
+def ensure_payments_table() -> None:
+    """Create/upgrade the payments log table. Additive only; never raises into startup."""
+    import app
+    try:
+        app.db_exec(PAYMENTS_DDL)
+        for stmt in PAYMENTS_ALTERS:
+            try:
+                app.db_exec(stmt)
+            except Exception:
+                pass
+    except Exception as e:
+        print("ensure_payments_table failed:", e)
+
+
+def _money(amount, currency):
+    cur = (currency or "").upper()
+    sym = PAY_CURRENCY_SYMBOL.get(cur)
+    if sym:
+        return "%s%.2f" % (sym, float(amount))
+    return "%.2f %s" % (float(amount), currency or "")
+
+
+def _resolve_customer(arg):
+    """(customer_id, display_name) for a customer by id or name; (None, arg) if unknown."""
+    import app
+    arg = (arg or "").strip()
+    if not arg:
+        return (None, "")
+    if arg.lstrip("-").isdigit():
+        r = app.db_query("SELECT id, name, display_name FROM customers WHERE id = ?", (int(arg),))
+    else:
+        r = app.db_query("SELECT id, name, display_name FROM customers WHERE name = ? OR display_name = ? LIMIT 1", (arg, arg))
+    if not r:
+        return (None, arg)
+    ch = r[0]
+    return (ch["id"], (ch.get("display_name") or ch["name"]))
+
+
+def _insert_payment(cid, name, amount, currency, tier_name, method, ref, update, note=""):
+    import app
+    app.db_exec(
+        "INSERT INTO customer_payments (customer_id, customer_name, tier_name, paid_date, amount, currency, method, reference, note, kind, recorded_by, recorded_at) "
+        "VALUES (?,?,?,CURDATE(),?,?,?,?,?, 'PAYMENT', ?, NOW())",
+        (cid, name, tier_name, float(amount), (currency or "ZAR").upper(), method, ref, note,
+         str(update.effective_user.id) if update.effective_user else ""))
+    r = app.db_query("SELECT id FROM customer_payments ORDER BY id DESC LIMIT 1")
+    return r[0]["id"] if r else "?"
+
+
+def _pd_customers():
+    import app
+    return app.db_query("SELECT id, name, display_name FROM customers WHERE COALESCE(is_operator,0)=0 ORDER BY name LIMIT 60")
+
+
+def _pd_tiers():
+    import app
+    return app.db_query("SELECT id, name, display_name, duration_days, price_zar FROM tiers WHERE is_active = 1 ORDER BY duration_days, name LIMIT 40")
+
+
+def _pd_reset(context):
+    for k in [k for k in context.user_data if k.startswith("pd_")]:
+        context.user_data.pop(k, None)
+
+
+def _pd_pick_text(custs):
+    return "*[1/5] Record a payment* — tap the client:\n\n" + "\n".join(
+        "%d. `%s`" % (i + 1, (c.get("display_name") or c["name"])) for i, c in enumerate(custs[:40]))
+
+
+def _pd_pick_kb(custs):
+    rows = [[InlineKeyboardButton((c.get("display_name") or c["name"]), callback_data="pd:%s" % c["id"])] for c in custs]
+    rows.append([InlineKeyboardButton("Cancel", callback_data="pdx")])
+    return _kb(rows)
+
+
+def _pd_tier_kb(tiers):
+    rows = []
+    for t in tiers:
+        lbl = t.get("display_name") or t["name"]
+        if t.get("duration_days"):
+            lbl = "%s (%sd)" % (lbl, t["duration_days"])
+        if t.get("price_zar"):
+            lbl += " R%s" % t["price_zar"]
+        rows.append([InlineKeyboardButton(lbl, callback_data="pdt:%s" % t["id"])])
+    rows.append([InlineKeyboardButton("No tier", callback_data="pdt:0"),
+                 InlineKeyboardButton("Cancel", callback_data="pdx")])
+    return _kb(rows)
+
+
+def _pd_cur_kb():
+    rows = [[InlineKeyboardButton(lbl, callback_data="pdc:%s" % code) for code, lbl in PAY_CURRENCIES]]
+    rows.append([InlineKeyboardButton("\u2039 Back", callback_data="pdb"),
+                 InlineKeyboardButton("Cancel", callback_data="pdx")])
+    return _kb(rows)
+
+
+def _pd_confirm_kb():
+    return _kb([[InlineKeyboardButton("Confirm", callback_data="pdk"),
+                 InlineKeyboardButton("\u2039 Back", callback_data="pdb"),
+                 InlineKeyboardButton("Cancel", callback_data="pdx")]])
+
+
+def _pd_summary(context):
+    return ("*[5/5] Confirm?*\n\n"
+            "Client: `%s` (id=`%s`)\n"
+            "Tier: `%s`\n"
+            "Amount: `%s`\n"
+            "Method/ref: `%s`" % (
+                context.user_data.get("pd_name", "?"),
+                context.user_data.get("pd_cid", "?"),
+                context.user_data.get("pd_tiername") or "\u2014",
+                _money(context.user_data.get("pd_amount", 0), context.user_data.get("pd_cur")),
+                context.user_data.get("pd_method") or "\u2014"))
+
+
+async def cmd_paid(update, context):
+    """/paid -> wizard (customer, tier, amount, currency). One-shot: /paid <client> <amount> [CUR] [method] [ref]."""
+    audit("paid")
+    a = context.args or []
+    if a:
+        if len(a) < 2:
+            await update.message.reply_text(
+                "Usage: `/paid <client> <amount> [currency] [method] [ref]`\n"
+                "Or send a bare `/paid` for the wizard.", parse_mode=ParseMode.MARKDOWN)
+            return ConversationHandler.END
+        try:
+            amount = float(a[1].replace(",", ""))
+        except ValueError:
+            await update.message.reply_text("Amount must be a number, e.g. /paid jane 250 ZAR")
+            return ConversationHandler.END
+        currency = a[2].upper() if len(a) > 2 else "ZAR"
+        method = a[3] if len(a) > 3 else None
+        ref = a[4] if len(a) > 4 else None
+        cid, name = _resolve_customer(a[0])
+        pid = _insert_payment(cid, name, amount, currency, None, method, ref, update)
+        extra = (" \u00b7 " + method) if method else ""
+        await update.message.reply_text(
+            "Recorded #%s: %s %s%s\nrecords only \u2014 nothing else changed" % (pid, name, _money(amount, currency), extra))
+        return ConversationHandler.END
+    custs = _pd_customers()
+    if not custs:
+        await update.message.reply_text("No customers found.")
+        return ConversationHandler.END
+    _pd_reset(context)
+    await update.message.reply_text(_pd_pick_text(custs), parse_mode=ParseMode.MARKDOWN,
+                                    reply_markup=_pd_pick_kb(custs))
+    return PD_SELECT
+
+
+async def pd_client_selected(update, context):
+    q = update.callback_query
+    await q.answer()
+    import app
+    cid = int(q.data.split(":", 1)[1])
+    rows = app.db_query("SELECT id, name, display_name FROM customers WHERE id = ?", (cid,))
+    if not rows:
+        await _safe_edit_text(q, "Client not found."); _pd_reset(context)
+        return ConversationHandler.END
+    context.user_data["pd_cid"] = cid
+    context.user_data["pd_name"] = rows[0].get("display_name") or rows[0]["name"]
+    tiers = _pd_tiers()
+    await _safe_edit_text(q, "*[2/5] Tier for `%s`* \u2014 tap one:" % context.user_data["pd_name"],
+                          parse_mode=ParseMode.MARKDOWN, reply_markup=_pd_tier_kb(tiers))
+    return PD_TIER
+
+
+async def pd_tier_chosen(update, context):
+    q = update.callback_query
+    await q.answer()
+    tid = int(q.data.split(":", 1)[1])
+    tier_name = None
+    if tid:
+        import app
+        r = app.db_query("SELECT name, display_name, price_zar FROM tiers WHERE id = ?", (tid,))
+        if r:
+            tier_name = r[0]["name"]
+            context.user_data["pd_tierprice"] = r[0].get("price_zar")
+            context.user_data["pd_tierlabel"] = r[0].get("display_name") or r[0]["name"]
+    context.user_data["pd_tiername"] = tier_name
+    hint = (" (tier price R%s)" % context.user_data["pd_tierprice"]) if context.user_data.get("pd_tierprice") else ""
+    await _safe_edit_text(q, "*[3/5] Amount paid for `%s`*%s\nType the amount, e.g. `250`." % (
+        context.user_data.get("pd_name", "?"), hint), parse_mode=ParseMode.MARKDOWN)
+    return PD_AMOUNT
+
+
+async def pd_amount_entered(update, context):
+    raw = (update.message.text or "").strip().replace(",", "")
+    try:
+        amount = float(raw)
+    except ValueError:
+        await update.message.reply_text("That is not a number \u2014 type the amount again, e.g. 250")
+        return PD_AMOUNT
+    context.user_data["pd_amount"] = amount
+    await update.message.reply_text("*[4/5] Currency?*", parse_mode=ParseMode.MARKDOWN, reply_markup=_pd_cur_kb())
+    return PD_CUR
+
+
+async def pd_cur_chosen(update, context):
+    q = update.callback_query
+    await q.answer()
+    cur = q.data.split(":", 1)[1].upper()
+    if cur not in dict(PAY_CURRENCIES):
+        await _safe_edit_text(q, "Unknown currency."); _pd_reset(context)
+        return ConversationHandler.END
+    context.user_data["pd_cur"] = cur
+    await _safe_edit_text(q, _pd_summary(context), parse_mode=ParseMode.MARKDOWN, reply_markup=_pd_confirm_kb())
+    return PD_CONFIRM
+
+
+async def pd_confirm(update, context):
+    q = update.callback_query
+    await q.answer("Saving...")
+    cid = context.user_data.get("pd_cid")
+    amount = context.user_data.get("pd_amount")
+    cur = context.user_data.get("pd_cur")
+    if cid is None or amount is None or not cur:
+        await _safe_edit_text(q, "Wizard state lost \u2014 send /paid again."); _pd_reset(context)
+        return ConversationHandler.END
+    name = context.user_data.get("pd_name", "?")
+    pid = _insert_payment(cid, name, amount, cur, context.user_data.get("pd_tiername"), None, None, update)
+    audit("paid", customer_id=cid, amount=amount, currency=cur, via="wizard",
+          operator=update.effective_user.username if update.effective_user else None)
+    await _safe_edit_text(q, "Recorded #%s: %s %s%s\nrecords only \u2014 nothing else changed" % (
+        pid, name, _money(amount, cur), (" \u00b7 " + context.user_data["pd_tierlabel"]) if context.user_data.get("pd_tierlabel") else ""),
+        parse_mode=ParseMode.MARKDOWN)
+    _pd_reset(context)
+    return ConversationHandler.END
+
+
+async def pd_back(update, context):
+    q = update.callback_query
+    await q.answer()
+    custs = _pd_customers()
+    await _safe_edit_text(q, _pd_pick_text(custs), parse_mode=ParseMode.MARKDOWN, reply_markup=_pd_pick_kb(custs))
+    return PD_SELECT
+
+
+async def pd_cancel(update, context):
+    q = getattr(update, "callback_query", None)
+    _pd_reset(context)
+    if q:
+        await q.answer(); await _safe_edit_text(q, "Payment wizard cancelled.")
+    else:
+        await update.message.reply_text("Payment wizard cancelled.")
+    return ConversationHandler.END
+
+
+def _pay_base():
+    return ("FROM customer_payments WHERE kind='PAYMENT' "
+            "AND id NOT IN (SELECT void_of FROM customer_payments WHERE void_of IS NOT NULL)")
+
+
+async def cmd_payments(update, context):
+    """/payments -> totals by currency; /payments <client> -> that client's history."""
+    audit("payments")
+    import app
+    a = context.args or []
+    if a:
+        cid, name = _resolve_customer(a[0])
+        if cid is not None:
+            rows = app.db_query("SELECT id, paid_date, amount, currency, method, reference, tier_name, kind, void_of FROM customer_payments WHERE customer_id = ? ORDER BY id DESC LIMIT 50", (cid,))
+        else:
+            rows = app.db_query("SELECT id, paid_date, amount, currency, method, reference, tier_name, kind, void_of FROM customer_payments WHERE customer_name = ? ORDER BY id DESC LIMIT 50", (name,))
+        if not rows:
+            await update.message.reply_text("No payments recorded for %s" % name); return
+        voided = {r["void_of"] for r in rows if r["void_of"] is not None}
+        tot = {}
+        for r in rows:
+            if r["kind"] == "PAYMENT" and r["id"] not in voided:
+                tot[r["currency"] or "?"] = tot.get(r["currency"] or "?", 0) + float(r["amount"])
+        head = ", ".join("%s" % _money(v, k) for k, v in tot.items()) or "0"
+        lines = ["*%s* \u2014 paid %s" % (name, head)]
+        for r in rows[:20]:
+            tag = " (VOID)" if (r["kind"] == "VOID" or r["id"] in voided) else ""
+            extra = " ".join(x for x in [r.get("tier_name"), r.get("method"), r.get("reference")] if x)
+            lines.append(("#%s %s %s %s%s" % (r["id"], r["paid_date"], _money(r["amount"], r["currency"]), extra, tag)).rstrip())
+        await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
+        return
+    allrows = app.db_query("SELECT currency, COUNT(*) n, COALESCE(SUM(amount),0) total " + _pay_base() + " GROUP BY currency ORDER BY currency")
+    mrows = app.db_query("SELECT currency, COUNT(*) n, COALESCE(SUM(amount),0) total " + _pay_base() + " AND DATE_FORMAT(paid_date,'%Y-%m')=DATE_FORMAT(CURDATE(),'%Y-%m') GROUP BY currency ORDER BY currency")
+    tc = app.db_query("SELECT COUNT(*) n " + _pay_base())
+    lines = ["*Payments received*", "All-time: %d payment(s)" % (tc[0]["n"] if tc else 0)]
+    lines += (["  %s \u2014 %s (%d)" % (r["currency"] or "?", _money(r["total"], r["currency"]), r["n"]) for r in allrows] or ["  (none yet)"])
+    lines.append("\nThis month:")
+    lines += (["  %s \u2014 %s (%d)" % (r["currency"] or "?", _money(r["total"], r["currency"]), r["n"]) for r in mrows] or ["  (none yet)"])
+    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
+
+
+async def cmd_dues(update, context):
+    """/dues -> active clients past / within 7 days of expiry (read-only)."""
+    audit("dues")
+    import app
+    rows = app.db_query("SELECT name, display_name, expires_at FROM customers "
+                        "WHERE is_active = 1 AND expires_at IS NOT NULL AND expires_at < (NOW() + INTERVAL 7 DAY) "
+                        "ORDER BY expires_at ASC LIMIT 60")
+    if not rows:
+        await update.message.reply_text("No active customers due within 7 days."); return
+    lines = ["*Due / expiring (7d)*"]
+    for r in rows:
+        lines.append("%s \u2014 %s" % ((r.get("display_name") or r["name"]), r["expires_at"]))
+    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
+
+
+async def cmd_paidundo(update, context):
+    """/paidundo <id> -> append a VOID row (nothing is ever deleted)."""
+    audit("paidundo")
+    import app
+    a = context.args or []
+    if not a or not a[0].isdigit():
+        await update.message.reply_text("Usage: /paidundo <payment id>"); return
+    pid = int(a[0])
+    r = app.db_query("SELECT id, customer_name, amount, currency FROM customer_payments WHERE id = ?", (pid,))
+    if not r:
+        await update.message.reply_text("No payment #%d" % pid); return
+    row = r[0]
+    app.db_exec("INSERT INTO customer_payments (customer_id, customer_name, paid_date, amount, currency, kind, void_of, recorded_by, recorded_at) "
+                "VALUES (NULL, ?, CURDATE(), 0, ?, 'VOID', ?, ?, NOW())",
+                (row["customer_name"], row["currency"], pid, str(update.effective_user.id) if update.effective_user else ""))
+    await update.message.reply_text("Voided #%d (%s %s) \u2014 appended a VOID row; nothing deleted." % (pid, row["customer_name"], _money(row["amount"], row["currency"])))
+
+
 BOT_COMMANDS = [
+    ("paid",      cmd_paid,      "Record a client payment (wizard)"),
+    ("payments",  cmd_payments,  "Payments report / a client history"),
+    ("dues",      cmd_dues,      "Active clients due within 7 days"),
+    ("paidundo",  cmd_paidundo,  "Void a payment (appends a VOID row)"),
     ("start",      cmd_start,      "Restart / show welcome"),
     ("help",       cmd_help,       "Show all commands"),
     ("status",     cmd_status,     "Live gateway / SA / sessions summary"),
@@ -3297,6 +3663,7 @@ def build_application() -> Application:
     # Recover any orphaned block markers from a previous bot crash
     # (see _startup_recover_orphaned_blocks docstring).
     _startup_recover_orphaned_blocks()
+    ensure_payments_table()
     from bot_persistence import MariaDBPersistence
 
     # Parse DB connection from /etc/vpn-portal.env DB_URL.
@@ -3453,6 +3820,29 @@ def build_application() -> Application:
     )
     renew_wiz_conv.persistence_ref = persistence
     application.add_handler(renew_wiz_conv)
+
+    paid_conv = MultiWorkerConversationHandler(
+        entry_points=[CommandHandler("paid", cmd_paid, filters=whitelist)],
+        states={
+            PD_SELECT: [CallbackQueryHandler(pd_client_selected, pattern=r"^pd:\d+$"),
+                        CallbackQueryHandler(pd_cancel, pattern=r"^pdx$")],
+            PD_TIER: [CallbackQueryHandler(pd_tier_chosen, pattern=r"^pdt:"),
+                      CallbackQueryHandler(pd_back, pattern=r"^pdb$"),
+                      CallbackQueryHandler(pd_cancel, pattern=r"^pdx$")],
+            PD_AMOUNT: [MessageHandler(filters.TEXT & ~filters.COMMAND, pd_amount_entered),
+                        CallbackQueryHandler(pd_cancel, pattern=r"^pdx$")],
+            PD_CUR: [CallbackQueryHandler(pd_cur_chosen, pattern=r"^pdc:"),
+                     CallbackQueryHandler(pd_back, pattern=r"^pdb$"),
+                     CallbackQueryHandler(pd_cancel, pattern=r"^pdx$")],
+            PD_CONFIRM: [CallbackQueryHandler(pd_confirm, pattern=r"^pdk$"),
+                         CallbackQueryHandler(pd_cancel, pattern=r"^pdx$")],
+        },
+        fallbacks=[CommandHandler("cancel", pd_cancel)],
+        persistent=True,
+        name="paid_conv",
+    )
+    paid_conv.persistence_ref = persistence
+    application.add_handler(paid_conv)
 
     for name, handler, _desc in BOT_COMMANDS:
         application.add_handler(CommandHandler(name, handler, filters=whitelist))
