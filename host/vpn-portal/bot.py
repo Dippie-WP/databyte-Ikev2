@@ -1682,7 +1682,7 @@ def disconnect_via_coa(eap_identity: str, block_seconds: int = 0) -> tuple[bool,
     - charon (NOT FreeRADIUS) owns UDP 3799. FreeRADIUS has NO `coa`
       virtual server enabled; sites-enabled/ has only `default` +
       `inner-tunnel`. So CoA/Disconnect packets hit charon's DAE plugin
-      directly, with secret `REDACTED`
+      directly, with secret `b305c63a5010d2c309e29df7bab0fe66`
       (stored in /root/.strongswan-dae-secret, mounted into the
       strongswan container via 10-eap-radius.conf).
     - charon's DAE plugin (RFC 5176) matches Disconnect-Request
@@ -1706,7 +1706,7 @@ def disconnect_via_coa(eap_identity: str, block_seconds: int = 0) -> tuple[bool,
     """
     if not eap_identity or eap_identity == "?":
         return False, "Invalid EAP identity (empty or '?'). Button data malformed."
-    secret = "REDACTED"
+    secret = "b305c63a5010d2c309e29df7bab0fe66"
     calling_station_id = ""
 
     # Build attributes for charon DAE matching. Start with User-Name
@@ -3275,7 +3275,11 @@ PAYMENTS_DDL = (
     "currency VARCHAR(8) NOT NULL DEFAULT 'ZAR',"
     "method VARCHAR(32) NULL,"
     "reference VARCHAR(128) NULL,"
+    "invoice_no VARCHAR(24) NULL,"
     "period VARCHAR(64) NULL,"
+    "period_start DATE NULL,"
+    "period_end DATE NULL,"
+    "external_id VARCHAR(64) NULL,"
     "note VARCHAR(255) NULL,"
     "kind VARCHAR(12) NOT NULL DEFAULT 'PAYMENT',"
     "void_of INT NULL,"
@@ -3283,13 +3287,50 @@ PAYMENTS_DDL = (
     "recorded_at DATETIME NOT NULL,"
     "INDEX ix_cp_customer (customer_id),"
     "INDEX ix_cp_name (customer_name),"
-    "INDEX ix_cp_date (paid_date)"
+    "INDEX ix_cp_date (paid_date),"
+    "UNIQUE INDEX ux_cp_invoice (invoice_no)"
     ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
 )
 PAYMENTS_ALTERS = [
     "ALTER TABLE customer_payments ADD COLUMN IF NOT EXISTS currency VARCHAR(8) NULL",
     "ALTER TABLE customer_payments ADD COLUMN IF NOT EXISTS tier_name VARCHAR(64) NULL",
+    "ALTER TABLE customer_payments ADD COLUMN IF NOT EXISTS invoice_no VARCHAR(24) NULL",
+    "ALTER TABLE customer_payments ADD COLUMN IF NOT EXISTS period_start DATE NULL",
+    "ALTER TABLE customer_payments ADD COLUMN IF NOT EXISTS period_end DATE NULL",
+    "ALTER TABLE customer_payments ADD COLUMN IF NOT EXISTS external_id VARCHAR(64) NULL",
+    "ALTER TABLE customer_payments ADD UNIQUE INDEX IF NOT EXISTS ux_cp_invoice (invoice_no)",
 ]
+
+INVOICE_SEQ_DDL = (
+    "CREATE TABLE IF NOT EXISTS invoice_seq ("
+    "yr INT NOT NULL PRIMARY KEY,"
+    "last_no INT NOT NULL DEFAULT 0"
+    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+)
+
+
+def ensure_invoice_seq() -> None:
+    """Create the per-year invoice counter table. Additive only; never raises."""
+    import app
+    try:
+        app.db_exec(INVOICE_SEQ_DDL)
+    except Exception as e:
+        print("ensure_invoice_seq failed:", e)
+
+
+def _next_invoice_no() -> str:
+    """Atomic per-year sequential invoice number: DAT-YYYY-NNNN.
+
+    INSERT .. ON DUPLICATE KEY UPDATE means concurrent writers each get a
+    distinct number without an application-level lock.
+    """
+    import app
+    yr = datetime.now(timezone.utc).year
+    app.db_exec("INSERT INTO invoice_seq (yr, last_no) VALUES (?, 1) "
+                "ON DUPLICATE KEY UPDATE last_no = last_no + 1", (yr,))
+    r = app.db_query("SELECT last_no FROM invoice_seq WHERE yr = ?", (yr,))
+    n = int(r[0]["last_no"]) if r else 1
+    return "DAT-%d-%04d" % (yr, n)
 
 
 def ensure_payments_table() -> None:
@@ -3330,15 +3371,19 @@ def _resolve_customer(arg):
     return (ch["id"], (ch.get("display_name") or ch["name"]))
 
 
-def _insert_payment(cid, name, amount, currency, tier_name, method, ref, update, note=""):
+def _insert_payment(cid, name, amount, currency, tier_name, method, ref, update,
+                    note="", paid_date=None, period_start=None, period_end=None):
+    """Append a PAYMENT row and assign a sequential invoice number. Returns (id, invoice_no)."""
     import app
+    inv = _next_invoice_no()
     app.db_exec(
-        "INSERT INTO customer_payments (customer_id, customer_name, tier_name, paid_date, amount, currency, method, reference, note, kind, recorded_by, recorded_at) "
-        "VALUES (?,?,?,CURDATE(),?,?,?,?,?, 'PAYMENT', ?, NOW())",
-        (cid, name, tier_name, float(amount), (currency or "ZAR").upper(), method, ref, note,
+        "INSERT INTO customer_payments (customer_id, customer_name, tier_name, paid_date, amount, currency, method, reference, invoice_no, period_start, period_end, note, kind, recorded_by, recorded_at) "
+        "VALUES (?,?,?,COALESCE(?,CURDATE()),?,?,?,?,?,?,?,?, 'PAYMENT', ?, NOW())",
+        (cid, name, tier_name, paid_date, float(amount), (currency or "ZAR").upper(), method, ref,
+         inv, period_start, period_end, note,
          str(update.effective_user.id) if update.effective_user else ""))
-    r = app.db_query("SELECT id FROM customer_payments ORDER BY id DESC LIMIT 1")
-    return r[0]["id"] if r else "?"
+    r = app.db_query("SELECT id FROM customer_payments WHERE invoice_no = ? LIMIT 1", (inv,))
+    return (r[0]["id"] if r else "?"), inv
 
 
 def _pd_customers():
@@ -3414,7 +3459,7 @@ async def cmd_paid(update, context):
     if a:
         if len(a) < 2:
             await update.message.reply_text(
-                "Usage: `/paid <client> <amount> [currency] [method] [ref]`\n"
+                "Usage: `/paid <client> <amount> [currency] [method] [ref] [date YYYY-MM-DD]`\n"
                 "Or send a bare `/paid` for the wizard.", parse_mode=ParseMode.MARKDOWN)
             return ConversationHandler.END
         try:
@@ -3425,11 +3470,13 @@ async def cmd_paid(update, context):
         currency = a[2].upper() if len(a) > 2 else "ZAR"
         method = a[3] if len(a) > 3 else None
         ref = a[4] if len(a) > 4 else None
+        paid_date = a[5] if len(a) > 5 else None
         cid, name = _resolve_customer(a[0])
-        pid = _insert_payment(cid, name, amount, currency, None, method, ref, update)
+        pid, inv = _insert_payment(cid, name, amount, currency, None, method, ref, update,
+                                   paid_date=paid_date)
         extra = (" \u00b7 " + method) if method else ""
         await update.message.reply_text(
-            "Recorded #%s: %s %s%s\nrecords only \u2014 nothing else changed" % (pid, name, _money(amount, currency), extra))
+            "Recorded %s (#%s): %s %s%s\nrecords only \u2014 nothing else changed" % (inv, pid, name, _money(amount, currency), extra))
         return ConversationHandler.END
     custs = _pd_customers()
     if not custs:
@@ -3511,11 +3558,11 @@ async def pd_confirm(update, context):
         await _safe_edit_text(q, "Wizard state lost \u2014 send /paid again."); _pd_reset(context)
         return ConversationHandler.END
     name = context.user_data.get("pd_name", "?")
-    pid = _insert_payment(cid, name, amount, cur, context.user_data.get("pd_tiername"), None, None, update)
-    audit("paid", customer_id=cid, amount=amount, currency=cur, via="wizard",
+    pid, inv = _insert_payment(cid, name, amount, cur, context.user_data.get("pd_tiername"), None, None, update)
+    audit("paid", customer_id=cid, amount=amount, currency=cur, via="wizard", invoice_no=inv,
           operator=update.effective_user.username if update.effective_user else None)
-    await _safe_edit_text(q, "Recorded #%s: %s %s%s\nrecords only \u2014 nothing else changed" % (
-        pid, name, _money(amount, cur), (" \u00b7 " + context.user_data["pd_tierlabel"]) if context.user_data.get("pd_tierlabel") else ""),
+    await _safe_edit_text(q, "Recorded %s (#%s): %s %s%s\nrecords only \u2014 nothing else changed" % (
+        inv, pid, name, _money(amount, cur), (" \u00b7 " + context.user_data["pd_tierlabel"]) if context.user_data.get("pd_tierlabel") else ""),
         parse_mode=ParseMode.MARKDOWN)
     _pd_reset(context)
     return ConversationHandler.END
@@ -3552,9 +3599,9 @@ async def cmd_payments(update, context):
     if a:
         cid, name = _resolve_customer(a[0])
         if cid is not None:
-            rows = app.db_query("SELECT id, paid_date, amount, currency, method, reference, tier_name, kind, void_of FROM customer_payments WHERE customer_id = ? ORDER BY id DESC LIMIT 50", (cid,))
+            rows = app.db_query("SELECT id, invoice_no, paid_date, amount, currency, method, reference, tier_name, kind, void_of FROM customer_payments WHERE customer_id = ? ORDER BY id DESC LIMIT 50", (cid,))
         else:
-            rows = app.db_query("SELECT id, paid_date, amount, currency, method, reference, tier_name, kind, void_of FROM customer_payments WHERE customer_name = ? ORDER BY id DESC LIMIT 50", (name,))
+            rows = app.db_query("SELECT id, invoice_no, paid_date, amount, currency, method, reference, tier_name, kind, void_of FROM customer_payments WHERE customer_name = ? ORDER BY id DESC LIMIT 50", (name,))
         if not rows:
             await update.message.reply_text("No payments recorded for %s" % name); return
         voided = {r["void_of"] for r in rows if r["void_of"] is not None}
@@ -3566,8 +3613,9 @@ async def cmd_payments(update, context):
         lines = ["*%s* \u2014 paid %s" % (name, head)]
         for r in rows[:20]:
             tag = " (VOID)" if (r["kind"] == "VOID" or r["id"] in voided) else ""
+            inv = r.get("invoice_no") or ("#%s" % r["id"])
             extra = " ".join(x for x in [r.get("tier_name"), r.get("method"), r.get("reference")] if x)
-            lines.append(("#%s %s %s %s%s" % (r["id"], r["paid_date"], _money(r["amount"], r["currency"]), extra, tag)).rstrip())
+            lines.append(("%s %s %s %s%s" % (inv, r["paid_date"], _money(r["amount"], r["currency"]), extra, tag)).rstrip())
         await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
         return
     allrows = app.db_query("SELECT currency, COUNT(*) n, COALESCE(SUM(amount),0) total " + _pay_base() + " GROUP BY currency ORDER BY currency")
@@ -3595,6 +3643,45 @@ async def cmd_dues(update, context):
     await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
 
 
+async def cmd_account(update, context):
+    """/account <name> -> invoices + renewal count + payment totals for one client."""
+    audit("account")
+    import app
+    a = context.args or []
+    if not a:
+        await update.message.reply_text("Usage: /account <client>"); return
+    cid, name = _resolve_customer(a[0])
+    if cid is not None:
+        rows = app.db_query(
+            "SELECT id, invoice_no, paid_date, amount, currency, method, reference, tier_name, kind, void_of "
+            "FROM customer_payments WHERE customer_id = ? ORDER BY id ASC", (cid,))
+        sub = "id `%s`" % cid
+    else:
+        rows = app.db_query(
+            "SELECT id, invoice_no, paid_date, amount, currency, method, reference, tier_name, kind, void_of "
+            "FROM customer_payments WHERE customer_name = ? ORDER BY id ASC", (name,))
+        sub = "by name"
+    if not rows:
+        await update.message.reply_text("No payments recorded for %s" % name); return
+    voided = {r["void_of"] for r in rows if r["void_of"] is not None}
+    pays = [r for r in rows if r["kind"] == "PAYMENT" and r["id"] not in voided]
+    tot = {}
+    for r in pays:
+        tot[r["currency"] or "?"] = tot.get(r["currency"] or "?", 0) + float(r["amount"])
+    head = ", ".join(_money(v, k) for k, v in tot.items()) or "0"
+    lines = ["*Account: %s* (%s)" % (name, sub),
+             "Renewals: *%d*" % len(pays),
+             "Total paid: %s" % head,
+             "",
+             "*Invoices / payments:*"]
+    for r in rows:
+        tag = " (VOID)" if (r["kind"] == "VOID" or r["id"] in voided) else ""
+        inv = r.get("invoice_no") or ("#%s" % r["id"])
+        extra = " ".join(x for x in [r.get("tier_name"), r.get("method"), r.get("reference")] if x)
+        lines.append(("%s  %s  %s %s%s" % (inv, r["paid_date"], _money(r["amount"], r["currency"]), extra, tag)).rstrip())
+    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
+
+
 async def cmd_paidundo(update, context):
     """/paidundo <id> -> append a VOID row (nothing is ever deleted)."""
     audit("paidundo")
@@ -3616,6 +3703,7 @@ async def cmd_paidundo(update, context):
 BOT_COMMANDS = [
     ("paid",      cmd_paid,      "Record a client payment (wizard)"),
     ("payments",  cmd_payments,  "Payments report / a client history"),
+    ("account",   cmd_account,   "Invoices + renewals + payments for a client"),
     ("dues",      cmd_dues,      "Active clients due within 7 days"),
     ("paidundo",  cmd_paidundo,  "Void a payment (appends a VOID row)"),
     ("start",      cmd_start,      "Restart / show welcome"),
@@ -3664,6 +3752,7 @@ def build_application() -> Application:
     # (see _startup_recover_orphaned_blocks docstring).
     _startup_recover_orphaned_blocks()
     ensure_payments_table()
+    ensure_invoice_seq()
     from bot_persistence import MariaDBPersistence
 
     # Parse DB connection from /etc/vpn-portal.env DB_URL.
