@@ -1682,9 +1682,10 @@ def disconnect_via_coa(eap_identity: str, block_seconds: int = 0) -> tuple[bool,
     - charon (NOT FreeRADIUS) owns UDP 3799. FreeRADIUS has NO `coa`
       virtual server enabled; sites-enabled/ has only `default` +
       `inner-tunnel`. So CoA/Disconnect packets hit charon's DAE plugin
-      directly, with secret `b305c63a5010d2c309e29df7bab0fe66`
-      (stored in /root/.strongswan-dae-secret, mounted into the
-      strongswan container via 10-eap-radius.conf).
+      directly, with the DAE shared secret read from the environment
+      variable `DAE_SECRET` (supplied by /etc/vpn-portal.env on the host;
+      the same value lives in /root/.strongswan-dae-secret, mounted into
+      the strongswan container via 10-eap-radius.conf). Never hardcoded.
     - charon's DAE plugin (RFC 5176) matches Disconnect-Request
       against active IKE_SAs by EITHER Acct-Session-Id OR
       Framed-IP-Address. User-Name alone does NOT match (charon
@@ -1706,7 +1707,9 @@ def disconnect_via_coa(eap_identity: str, block_seconds: int = 0) -> tuple[bool,
     """
     if not eap_identity or eap_identity == "?":
         return False, "Invalid EAP identity (empty or '?'). Button data malformed."
-    secret = "b305c63a5010d2c309e29df7bab0fe66"
+    secret = os.environ.get("DAE_SECRET", "")
+    if not secret:
+        return False, "DAE secret not configured (set DAE_SECRET in /etc/vpn-portal.env)."
     calling_station_id = ""
 
     # Build attributes for charon DAE matching. Start with User-Name
