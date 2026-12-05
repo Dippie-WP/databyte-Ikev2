@@ -2861,6 +2861,78 @@ def unarchive_customer(customer_id: int, user: dict = Depends(require_session)):
     return {"ok": True, "customer_id": int(customer_id), "password_regenerated_for_devices": regenerated}
 
 
+# ---------- 2026-12-05 — temporary freeze / unfreeze ----------
+class FreezeReq(BaseModel):
+    minutes: int = 1440          # default 24h; clamp 1..43200 (30 days)
+    reason: Optional[str] = None
+    drop_session: bool = True     # also send Disconnect-Requests for live IKE_SAs
+
+
+@app.post("/api/customers/{customer_id}/freeze")
+def freeze_customer_endpoint(customer_id: int, req: FreezeReq, user: dict = Depends(require_session)):
+    """TEMP suspension: deny NEW authentications until `minutes` elapses.
+
+    Never touches credentials (no DISABLED marker, no password rotation), so
+    unfreeze restores the customer on the profile they already have. Auto-lifts
+    via the freeze-sweeper timer.
+    """
+    cust = db_query(f"SELECT id, name, is_operator FROM customers WHERE id = {int(customer_id)};")
+    if not cust:
+        raise HTTPException(404, "customer not found")
+    if cust[0]["is_operator"]:
+        raise HTTPException(403, "cannot freeze the operator account")
+    import freeze as freeze_mod
+    conn = freeze_mod.connect()
+    try:
+        try:
+            res = freeze_mod.freeze(
+                conn, cust[0]["name"], int(req.minutes),
+                actor=f"portal:{user.get('name') or 'operator'}", reason=req.reason)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        sent = 0
+        if req.drop_session:
+            for ident in res["identities"]:
+                n = freeze_mod.drop_live(conn, ident)
+                sent += max(0, n)
+    finally:
+        conn.close()
+    _audit(user.get("name") or "operator", "customer_freeze", {
+        "customer_id": int(customer_id),
+        "name": res["customer"],
+        "minutes": int(req.minutes),
+        "identities": res["identities"],
+        "until": res["until"],
+        "reason": req.reason,
+        "disconnect_requests_sent": sent,
+    })
+    return {"ok": True, "customer": res["customer"], "customer_id": res["customer_id"],
+            "identities": res["identities"], "until": res["until"],
+            "disconnect_requests_sent": sent, "credentials_untouched": True}
+
+
+@app.post("/api/customers/{customer_id}/unfreeze")
+def unfreeze_customer_endpoint(customer_id: int, user: dict = Depends(require_session)):
+    """Lift a freeze. Deletes only the lock + Reject/Reply rows -- the customer's
+    stored password and NT hash are never rewritten, so no re-provisioning."""
+    cust = db_query(f"SELECT id, name, is_operator FROM customers WHERE id = {int(customer_id)};")
+    if not cust:
+        raise HTTPException(404, "customer not found")
+    import freeze as freeze_mod
+    conn = freeze_mod.connect()
+    try:
+        res = freeze_mod.unfreeze(conn, cust[0]["name"], actor=f"portal:{user.get('name') or 'operator'}")
+    finally:
+        conn.close()
+    _audit(user.get("name") or "operator", "customer_unfreeze", {
+        "customer_id": int(customer_id),
+        "name": res["customer"],
+        "identities": res["identities"],
+    })
+    return {"ok": True, "customer": res["customer"], "customer_id": res["customer_id"],
+            "identities": res["identities"], "was_frozen": bool(res["identities"])}
+
+
 @app.delete("/api/customers/{customer_id}")
 def delete_customer(customer_id: int, confirm: str = "", user: dict = Depends(require_session)):
     """v1.2.12 — HARD delete. Cascades: devices, alerts, purchases, audit_log, EAP secret from rw-eap.conf.
