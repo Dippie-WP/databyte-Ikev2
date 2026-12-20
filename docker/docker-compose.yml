@@ -21,7 +21,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: zun/strongswan:6.0.7-mschapv2-attrsql
+    image: zun/strongswan:6.2.0-mschapv2-attrsql
     container_name: strongswan
     profiles: [vpn]
     network_mode: host

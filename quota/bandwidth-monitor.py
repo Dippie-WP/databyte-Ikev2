@@ -40,7 +40,8 @@ import logging
 import os
 import re
 import signal
-import sqlite3
+import pymysql
+import pymysql.cursors
 import subprocess
 import sys
 import time
@@ -73,7 +74,12 @@ nft_remove_download_output_rule = _nft_helpers.remove_download_output_rule
 download_output_rule_present = _nft_helpers.download_output_rule_present
 
 # === Config (paths) ===
-DB_PATH = Path("/var/lib/strongswan/ipsec.db")
+# === MariaDB config (portal business data lives in MariaDB radius since Phase 4E,
+# 2026-07-12; the old SQLite /var/lib/strongswan/ipsec.db is charon-only and empty) ===
+_MARIADB_HOST = "127.0.0.1"
+_MARIADB_USER = "radius"
+_MARIADB_DB = "radius"
+_MARIADB_PW_FILE = Path("/root/.mariadb-radius-pw")
 
 # Network interfaces — these are runtime-detected but can be overridden
 EGRESS_IFACE_DEFAULT = "eth0"     # public-facing interface
@@ -500,23 +506,58 @@ def list_active_vips() -> dict[str, dict[str, str]]:
     return out
 
 
-# === DB lookup ===
+# === DB lookup (MariaDB) ===
 
-def lookup_customer_bandwidth(db: sqlite3.Connection, username: str) -> tuple[int, int] | None:
+def _read_radius_db_password():
+    """Read MariaDB radius@127.0.0.1 password from /root/.mariadb-radius-pw."""
+    if not _MARIADB_PW_FILE.exists():
+        log.error("RADIUS password file missing: %s", _MARIADB_PW_FILE)
+        return None
+    try:
+        text = _MARIADB_PW_FILE.read_text()
+    except (PermissionError, OSError) as e:
+        log.error("Cannot read %s: %s (bandwidth-monitor must run as root)", _MARIADB_PW_FILE, e)
+        return None
+    for line in text.splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            return line
+    log.error("No password line found in %s", _MARIADB_PW_FILE)
+    return None
+
+
+def _open_mariadb():
+    """Open a MariaDB connection with DictCursor. Returns None on failure."""
+    pw = _read_radius_db_password()
+    if not pw:
+        return None
+    try:
+        return pymysql.connect(
+            host=_MARIADB_HOST, user=_MARIADB_USER, password=pw, database=_MARIADB_DB,
+            cursorclass=pymysql.cursors.DictCursor, autocommit=False,
+            connect_timeout=5, read_timeout=10, write_timeout=10,
+        )
+    except pymysql.MySQLError as e:
+        log.error("MariaDB connect failed: %s", e)
+        return None
+
+
+def lookup_customer_bandwidth(db, username: str) -> tuple[int, int] | None:
     """Return (down_mbps, up_mbps) for a username, or None if not found.
 
-    Resolves username → users → devices → customers.
+    Resolves username → users → devices → customers in MariaDB `radius`.
     """
-    cur = db.execute("""
-        SELECT c.bandwidth_down_mbps, c.bandwidth_up_mbps
-        FROM users u
-        JOIN devices d  ON d.strongswan_user_id = u.id
-        JOIN customers c ON c.id = d.customer_id
-        WHERE u.name = ?
-        LIMIT 1
-    """, (username,))
-    row = cur.fetchone()
-    return (row[0], row[1]) if row else None
+    with db.cursor() as cur:
+        cur.execute("""
+            SELECT c.bandwidth_down_mbps, c.bandwidth_up_mbps
+            FROM users u
+            JOIN devices d  ON d.strongswan_user_id = u.id
+            JOIN customers c ON c.id = d.customer_id
+            WHERE u.name = %s
+            LIMIT 1
+        """, (username,))
+        row = cur.fetchone()
+    return (row["bandwidth_down_mbps"], row["bandwidth_up_mbps"]) if row else None
 
 
 # === Main loop ===
@@ -526,7 +567,9 @@ def run_iteration(iface: str) -> tuple[int, int]:
 
     Returns (added, removed) counts.
     """
-    db = sqlite3.connect(str(DB_PATH))
+    db = _open_mariadb()
+    if db is None:
+        raise RuntimeError("Cannot open MariaDB — check /root/.mariadb-radius-pw")
     try:
         active = list_active_vips()
         applied_vips = set()

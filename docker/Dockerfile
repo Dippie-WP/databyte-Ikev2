@@ -1,4 +1,4 @@
-# strongSwan 6.0.7 - custom build with attr-sql + sqlite + EAP-MSCHAPv2
+# strongSwan 6.2.0 - custom build with attr-sql + sqlite + EAP-MSCHAPv2
 #
 # 2026-06-16 r2 changes (vs upstream strongx509/strongswan:6.0.6):
 #   - +--enable-eap-mschapv2 --enable-eap-radius (upstream lacks these)
@@ -18,13 +18,13 @@
 FROM ubuntu:24.04
 LABEL org.opencontainers.image.authors="Andreas Steffen <andreas.steffen@strongswan.org> (upstream); Zun (fork)"
 LABEL org.opencontainers.image.source="https://github.com/strongX509/docker"
-LABEL zun.fork.delta="+eap-mschapv2 +eap-radius; +attr-sql +sqlite; VERSION 6.0.7 for CVE-2026-47895; baked strongswan.conf with start-scripts"
-ENV VERSION="6.0.7"
+LABEL zun.fork.delta="+eap-mschapv2 +eap-radius; +attr-sql +sqlite; VERSION 6.1.0 for CVE-2026-47895; baked strongswan.conf with start-scripts"
+ENV VERSION="6.2.0"
 
 WORKDIR /strongswan-build
 
 RUN \
-  DEV_PACKAGES="wget bzip2 make gcc libssl-dev libsqlite3-dev" && \
+  DEV_PACKAGES="wget bzip2 make gcc libssl-dev libsqlite3-dev pkg-config" && \
   apt-get -y update && \
   apt-get -y install iproute2 iputils-ping nano $DEV_PACKAGES && \
   \
@@ -63,7 +63,3 @@ COPY start.sh /start.sh
 RUN chmod +x /start.sh
 
 EXPOSE 500 4500
-
-# Phase 5: eap-radius plugin connects outbound to FreeRADIUS on 127.0.0.1:1812/1813.
-# Container uses network_mode: host so EXPOSE is documentation only — no port mapping.
-# UDP 1812 (auth) and UDP 1813 (acct) are FreeRADIUS-bound, not charon-bound.
