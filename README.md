@@ -12,8 +12,8 @@ A self-hosted IKEv2 VPN gateway running in a Docker container on an LXC host. Pe
 
 ## Key facts
 
-- **Image:** `zun/strongswan:6.0.7-mschapv2-attrsql` (custom build)
-- **strongSwan:** 6.0.7 (CVE-2026-47895 patched)
+- **Image:** `zun/strongswan:6.2.0-mschapv2-attrsql` (custom build)
+- **strongSwan:** 6.2.0
 - **Auth:** server-cert (RSA-2048 + PKCS#1 v1.5) + EAP-MSCHAPv2 (primary), PSK (fallback)
 - **Pool:** `10.99.0.0/24` — per-user sticky VIPs via attr-sql + SQLite
 - **Production VPS:** Xneelo Johannesburg — `myvpn.databyte.co.za`

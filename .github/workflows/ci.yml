@@ -36,8 +36,8 @@ jobs:
           # charon lives at /usr/libexec/ipsec/charon, not in PATH
           VERSION=$(docker run --rm --entrypoint /usr/libexec/ipsec/charon strongswan:ci --version)
           echo "charon reports: $VERSION"
-          if ! echo "$VERSION" | grep -q "strongSwan 6.0.7"; then
-            echo "::error::charon version mismatch (expected strongSwan 6.0.7)"
+          if ! echo "$VERSION" | grep -q "strongSwan 6.2.0"; then
+            echo "::error::charon version mismatch (expected strongSwan 6.2.0)"
             exit 1
           fi
 
